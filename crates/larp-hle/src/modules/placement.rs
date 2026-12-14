@@ -364,6 +364,20 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    // A console title keeps seven cores busy. Binding it and the frame threads to
+    // a handful of faster cores (4 Zen 5 beside 8 Zen 5c on a Ryzen AI 9 HX 370)
+    // starves them, while the other class runs the same code at a lower clock.
+    let bound_cores = classed_cores().map_or(0, |cores| cores_within(&cores, wanted));
+    if bound_cores < MIN_BOUND_CORES {
+        tracing::info!(
+            bound = listed(wanted),
+            cores = bound_cores,
+            processors = listed(allowed as u64),
+            "thread placement: too few cores of the fastest kind to hold the title; nothing is bound \
+             (LARP_CORES=free does the same, LARP_CORES=title asks for the console's placement)"
+        );
+        return None;
+    }
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
@@ -372,6 +386,15 @@ fn chosen() -> Option<usize> {
         "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
+}
+
+/// Fewest physical cores [`Mode::Fast`] binds the title to. Six keeps the
+/// placement on 6P+8E Intel parts, whose efficiency cores are far slower.
+const MIN_BOUND_CORES: usize = 6;
+
+/// How many of `cores` have a processor in `mask`.
+fn cores_within(cores: &[(u8, u64)], mask: u64) -> usize {
+    cores.iter().filter(|core| core.1 & mask != 0).count()
 }
 
 /// Whose a bound thread is.
@@ -744,7 +767,21 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+    use super::{CONSOLE_PROCESSORS, MIN_BOUND_CORES, cores_within, largest_cache_mask};
+
+    #[test]
+    fn four_fast_cores_are_too_few_to_bind_six_are_enough() {
+        // Ryzen AI 9 HX 370: 4 Zen 5 (class 1) then 8 Zen 5c (class 0), two threads each.
+        let strix: Vec<(u8, u64)> = (0..12).map(|n| (u8::from(n < 4), 0b11u64 << (2 * n))).collect();
+        assert_eq!(cores_within(&strix, 0xff), 4);
+        assert!(cores_within(&strix, 0xff) < MIN_BOUND_CORES);
+        // i5-14600KF: 6 P-cores with two threads, then 8 single-thread E-cores.
+        let raptor: Vec<(u8, u64)> = (0..6)
+            .map(|n| (1, 0b11u64 << (2 * n)))
+            .chain((0..8).map(|n| (0, 1u64 << (12 + n))))
+            .collect();
+        assert_eq!(cores_within(&raptor, 0xfff), MIN_BOUND_CORES);
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {
