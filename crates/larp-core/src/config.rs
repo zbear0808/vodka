@@ -26,6 +26,7 @@ impl Config {
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
+        let cache_dir = isolated_cache(cache_dir, |key| std::env::var_os(key));
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
     }
@@ -72,6 +73,41 @@ fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Resul
         .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+/// Dev build: the shared `%LOCALAPPDATA%/larp/cache`, which the main VODKA
+/// build fills with its shader and pipeline caches, is swapped for
+/// `%LOCALAPPDATA%/larp-dev/cache` so this build never writes there, even
+/// when a launcher names it in `LARP_CACHE_DIR`. Any other folder is kept.
+fn isolated_cache(cache_dir: PathBuf, var: impl Fn(&str) -> Option<OsString> + Copy) -> PathBuf {
+    let Ok(shared) = default_dir_from("cache", var) else {
+        return cache_dir;
+    };
+    if !same_dir(&cache_dir, &shared) {
+        return cache_dir;
+    }
+    let isolated = shared
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| cache_dir.clone(), |base| base.join("larp-dev").join("cache"));
+    tracing::info!(
+        shared = %shared.display(),
+        used = %isolated.display(),
+        "dev build: keeping the main build's shader and pipeline cache untouched"
+    );
+    isolated
+}
+
+/// Whether `a` and `b` name the same folder: resolved when they exist, else
+/// compared as text (without case on Windows).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).trim_end_matches('\\').to_owned();
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    };
+    key(a) == key(b)
 }
 
 /// `<dir>/<name>` when it is an existing folder outside the source tree.
@@ -163,6 +199,18 @@ mod tests {
         std::fs::write(install.0.join("cache"), b"").unwrap();
 
         assert_eq!(portable_dir(&install.0, "cache"), None);
+    }
+
+    #[test]
+    fn the_shared_cache_is_swapped_for_the_dev_cache() {
+        let var = |k: &str| (k == "LOCALAPPDATA").then(|| OsString::from("/local"));
+        let shared = Path::new("/local").join("larp").join("cache");
+        assert_eq!(
+            isolated_cache(shared, var),
+            Path::new("/local").join("larp-dev").join("cache")
+        );
+        let other = Path::new("/elsewhere").join("cache");
+        assert_eq!(isolated_cache(other.clone(), var), other);
     }
 
     #[test]
