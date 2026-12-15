@@ -45,6 +45,21 @@ function Install-Exe([string]$exe) {
     }
     Copy-Item -LiteralPath $exe -Destination $dest -Force
     Write-Host "installed $exe -> $dest"
+    # The exe reads its shader replacements from shader-replace beside it:
+    # they must be this source's (build.rs writes them to target\shader-replace).
+    $shaders = Join-Path $repo 'target\shader-replace'
+    $destShaders = Join-Path $InstallDir 'shader-replace'
+    $backupShaders = Join-Path $InstallDir 'shader-replace.pre-pgo'
+    if (Test-Path -LiteralPath $shaders) {
+        if ((Test-Path -LiteralPath $destShaders) -and -not (Test-Path -LiteralPath $backupShaders)) {
+            Move-Item -LiteralPath $destShaders -Destination $backupShaders
+            Write-Host "kept the original shader replacements as $backupShaders"
+        } elseif (Test-Path -LiteralPath $destShaders) {
+            Remove-Item -LiteralPath $destShaders -Recurse -Force
+        }
+        Copy-Item -LiteralPath $shaders -Destination $destShaders -Recurse
+        Write-Host "installed shader replacements -> $destShaders"
+    }
 }
 
 function Invoke-Cargo([string]$targetDir, [string]$rustflags) {
@@ -101,6 +116,12 @@ switch ($Stage) {
         if (-not $InstallDir) { throw '-InstallDir is required' }
         $backup = Join-Path $InstallDir 'vodka.exe.pre-pgo'
         Move-Item -LiteralPath $backup -Destination (Join-Path $InstallDir 'vodka.exe') -Force
+        $backupShaders = Join-Path $InstallDir 'shader-replace.pre-pgo'
+        if (Test-Path -LiteralPath $backupShaders) {
+            $destShaders = Join-Path $InstallDir 'shader-replace'
+            if (Test-Path -LiteralPath $destShaders) { Remove-Item -LiteralPath $destShaders -Recurse -Force }
+            Move-Item -LiteralPath $backupShaders -Destination $destShaders
+        }
         Write-Host 'restored the original vodka.exe'
     }
 }
