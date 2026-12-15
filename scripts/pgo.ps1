@@ -103,7 +103,7 @@ switch ($Stage) {
         }
         if (-not $profdata) { throw 'llvm-profdata not found (rustup component add llvm-tools)' }
         $files = @(Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -ErrorAction SilentlyContinue)
-        if ($files.Count -eq 0) { throw "no profiles in $raw: run the instrumented build first" }
+        if ($files.Count -eq 0) { throw "no profiles in ${raw}: run the instrumented build first" }
         & $profdata.FullName merge -o $merged @($files | ForEach-Object FullName)
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
         $mergedArg = $merged -replace '\\', '/'
