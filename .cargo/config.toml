@@ -3,3 +3,11 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# Local, this machine only (Ryzen AI 9 HX 370, Zen 5 + Zen 5c): code generated
+# and scheduled for Zen 5 (AVX-512, BMI2, its pipeline model) instead of the
+# generic x86-64-v3 baseline of the published builds. A RUSTFLAGS environment
+# variable replaces this list (scripts/build-release.ps1 and scripts/pgo.ps1
+# pass the same CPU).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=znver5"]

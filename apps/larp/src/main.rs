@@ -51,6 +51,12 @@ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimallo
 const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+/// `mi_option_arena_eager_commit` (4) and `mi_option_page_full_retain` (36),
+/// same header and check as above.
+#[cfg(windows)]
+const MI_OPTION_ARENA_EAGER_COMMIT: i32 = 4;
+#[cfg(windows)]
+const MI_OPTION_PAGE_FULL_RETAIN: i32 = 36;
 
 #[cfg(windows)]
 unsafe extern "C" {
@@ -59,16 +65,56 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+/// Sets mimalloc's defaults. Defaults only: a `MIMALLOC_*` environment
+/// variable marks its option initialised and still wins.
+///
+/// Default (this machine: 32 GB, CPU-bound translation): trade memory for
+/// CPU. Freed pages are never purged (no `VirtualFree(MEM_DECOMMIT)` /
+/// recommit churn, no demand-zero page faults on the translation and
+/// recording threads when a page is reused), arenas are committed when made
+/// and more full pages are retained per size class.
+/// `LARP_ALLOC_LOWMEM=1` restores the DarlingLucia / MiniXS low-commit
+/// tuning (purge after 200 ms, commit on demand).
 #[cfg(windows)]
 fn tune_allocator() {
+    let low_mem = matches!(
+        std::env::var("LARP_ALLOC_LOWMEM").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes")
+    );
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        if low_mem {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        } else {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, -1);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 0);
+            mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 1);
+            mi_option_set_default(MI_OPTION_PAGE_FULL_RETAIN, 8);
+        }
     }
+}
+
+/// The PGO training build (`scripts/pgo.ps1`, `--cfg vodka_pgo` with
+/// `-Cprofile-generate`): the counters are written every 15 s, since the
+/// title ends the process with `ExitProcess`, past the profiler runtime's
+/// own write at `exit`. Each write holds every count so far (it replaces
+/// the file of the last one).
+#[cfg(vodka_pgo)]
+fn pgo_flush() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let spawned = std::thread::Builder::new().name("larp-pgo".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            // SAFETY: the profiler runtime linked by -Cprofile-generate; it
+            // only reads the counters.
+            let failed = unsafe { __llvm_profile_write_file() };
+            tracing::debug!(failed, "pgo: profile counters written");
+        }
+    });
+    tracing::warn!(ok = spawned.is_ok(), "pgo: instrumented training build, counters written every 15 s");
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
@@ -251,6 +297,8 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    #[cfg(vodka_pgo)]
+    pgo_flush();
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

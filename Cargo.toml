@@ -53,6 +53,8 @@ mimalloc = { version = "0.1.52", default-features = false }
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+# `--cfg vodka_pgo`: the instrumented build of `scripts/pgo.ps1`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vodka_pgo)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
