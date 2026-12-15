@@ -105,6 +105,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
     "LARP_SUBMIT_AHEAD",
+    "LARP_SUBMIT_AHEAD_JOIN",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
@@ -114,6 +115,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_SCALE",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
+    // Heap samplers only (`crate::sampler::with_forced_anisotropy`).
+    "LARP_ANISO",
     "LARP_XESS_FG",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
@@ -159,9 +162,28 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_PRIORITY_MAX",
     "LARP_PRIORITY_BOOST",
     "LARP_DSTORAGE_WORKERS",
+    "LARP_CONSOLE_MAP",
+    // Present-path and latency A/B switches: the swap chain's buffer count
+    // under Streamline and the Reflex mode change no pipeline description.
+    "LARP_SL_BUFFERS",
+    "LARP_REFLEX",
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    // Submission, queue, feed and worker switches: none is read by a shader's
+    // translation or a pipeline's description (A/B without a re-describe).
+    "LARP_PIPELINE_WORKERS",
+    "LARP_THROTTLE_NV_COMPILER",
+    "LARP_NV_COMPILER_PRIO",
+    "LARP_OPT_FEED_UNLOCKED",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_FENCE_WAIT",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_ONE_QUEUE",
+    "LARP_COALESCE_SENDS",
+    "LARP_HEAP_SCATTER",
+    "LARP_AUDIO_ASYNC",
+    "LARP_INFLATE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

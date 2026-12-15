@@ -934,7 +934,15 @@ fn start() {
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
     // `LARP_THIN_MASK=8-23`: the translators on these processors only.
-    let thin_mask = std::env::var("LARP_THIN_MASK").ok().and_then(|v| crate::host::cpu_list(&v));
+    let thin_mask = std::env::var("LARP_THIN_MASK").ok().and_then(|v| {
+        let mask = crate::host::cpu_list(&v);
+        if mask.is_none() {
+            // Only processor numbers here (`8-23`, `0xffff00`): the words
+            // `fast` / `slow` of the other `LARP_*_CORES` are not read.
+            tracing::warn!(value = v.trim(), "deferred lists: LARP_THIN_MASK is not a list of processors (e.g. 8-23); the translators are not bound");
+        }
+        mask
+    });
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -980,6 +988,7 @@ fn start() {
         largest_first = largest_first(),
         priority = if boost_prio { "above_normal" } else { "normal" },
         cores = if thin_mask.is_some() { "mask" } else if fast_cores { "fast" } else { "all" },
+        mask = %thin_mask.map(|m| format!("{m:#x}")).unwrap_or_default(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }

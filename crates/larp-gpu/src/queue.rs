@@ -339,6 +339,11 @@ pub(crate) struct Ahead {
 // which drains `submitahead` first.
 unsafe impl Send for Ahead {}
 
+/// The most title lists [`Ahead::join`] makes one submission of: well under
+/// the lists in the air at which a submission waits for the card
+/// (`crate::host`'s `LATE_MOST`, 256).
+const JOIN_MOST_LISTS: usize = 128;
+
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
@@ -355,6 +360,35 @@ impl Ahead {
 
     pub(crate) fn lists(&self) -> usize {
         self.lists
+    }
+
+    /// `LARP_SUBMIT_AHEAD_JOIN` (`crate::submitahead`): takes `next`, the
+    /// title submission queued right behind this one with nothing between
+    /// them, into this one when both are for the same title queue and none of
+    /// this one's lists waits for a memory value, so that `larp-submit-ahead`
+    /// prepares and sends them as one host submission: what one host
+    /// submission costs whatever its size (the write-watch asking, the sends
+    /// of the copy queue, the sweep, the signals) is paid once. The lists keep
+    /// their order: this one's, then `next`'s, then `next`'s parts behind its
+    /// waits. Gives `next` back otherwise, or past [`JOIN_MOST_LISTS`].
+    pub(crate) fn join(&mut self, next: Ahead) -> Result<(), Ahead> {
+        if next.queue != self.queue || !self.tail.is_empty() || self.lists + next.lists > JOIN_MOST_LISTS {
+            return Err(next);
+        }
+        let Ahead { head, tail, lists, .. } = next;
+        for (taken, order) in head {
+            match self.head.first_mut() {
+                Some((mine, mine_order)) => {
+                    let base = mine.len();
+                    mine.extend(taken);
+                    mine_order.extend(order.into_iter().map(|i| i + base));
+                }
+                None => self.head.push((taken, order)),
+            }
+        }
+        self.tail = tail;
+        self.lists += lists;
+        Ok(())
     }
 
     pub(crate) fn run(self) {
@@ -801,7 +835,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            let began = std::time::Instant::now();
             made = crate::list::thin_submitted(lists);
+            crate::submitahead::thin_waited(began);
             &made[..]
         } else {
             lists

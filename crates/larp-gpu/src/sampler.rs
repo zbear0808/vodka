@@ -5,6 +5,41 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// `LARP_ANISO=N` (2 to 16; unset, 0 or 1 off): the title's heap samplers that
+/// filter trilinearly (min, mag and mip linear, no comparison, no min/max
+/// reduction), or anisotropically below `N`, are made anisotropic at `N`.
+/// Texture quality for the card's time alone: a sampler is made when the
+/// title writes its descriptor, not per draw. Immediate samplers in shader
+/// code (decoded with the translation) are left as they are. Read once.
+fn forced_anisotropy() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(16);
+        if n >= 2 {
+            tracing::info!(anisotropy = n, "samplers: trilinear heap samplers made anisotropic (LARP_ANISO)");
+            n
+        } else {
+            0
+        }
+    })
+}
+
+/// `desc` with [`forced_anisotropy`] applied; as it came when that is off.
+pub(crate) fn with_forced_anisotropy(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let n = forced_anisotropy();
+    if n == 0 {
+        return desc;
+    }
+    // Reduction bits (7 and up) 0: a plain sampler, no comparison or min/max.
+    if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR
+        || (desc.Filter == D3D12_FILTER_ANISOTROPIC && desc.MaxAnisotropy < n)
+    {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(n);
+    }
+    desc
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {

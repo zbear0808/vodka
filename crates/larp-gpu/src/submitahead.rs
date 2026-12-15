@@ -137,12 +137,32 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Title `ExecuteCommandLists` calls that waited for their lists' translation
+/// (`crate::list::thin_submitted`, on the title's thread before the lists are
+/// taken), and their microseconds.
+const THIN: usize = LATE + 1;
+const THIN_US: usize = THIN + 1;
+/// Title submissions taken into the one queued before them ([`joining`]).
+const JOINED: usize = THIN_US + 1;
+const N: usize = JOINED + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+/// Frames presented since the last [`line`].
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// When the last [`line`] was made, for the worker's busy share.
+static LAST_LINE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Counts `n` presented frames toward the next [`line`] (called by the frame
+/// line's one-second window, whose counts are reset more often than [`STATS`]).
+pub(crate) fn frames_presented(n: u32) {
+    if on() {
+        FRAMES.fetch_add(u64::from(n), Relaxed);
+    }
+}
 
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
@@ -197,6 +217,16 @@ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     push(Work::Call(Box::new(call)));
 }
 
+/// The title's `ExecuteCommandLists` waited from `began` for its lists to be
+/// translated (counted for [`line`]).
+pub(crate) fn thin_waited(began: Instant) {
+    if !on() {
+        return;
+    }
+    add(THIN, 1);
+    add(THIN_US, began.elapsed().as_micros() as u64);
+}
+
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
@@ -228,6 +258,49 @@ fn run(work: Work) {
     }
 }
 
+/// Whether `LARP_SUBMIT_AHEAD_JOIN=1`: the worker takes title submissions
+/// queued back to back for the same title queue, with no signal or wait
+/// between them, as one host submission ([`crate::queue::Ahead::join`]).
+/// Opt-in. Only what is already waiting is joined: nothing is held back for
+/// it.
+fn joining() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SUBMIT_AHEAD_JOIN").is_ok_and(|v| opted_value(&v));
+        if on {
+            tracing::info!(
+                "submit ahead (LARP_SUBMIT_AHEAD_JOIN=1): title submissions waiting back to back for one queue are \
+                 prepared and sent as one"
+            );
+        }
+        on
+    })
+}
+
+/// Takes into `work`, if it is a title submission, those queued right
+/// behind it that [`crate::queue::Ahead::join`] accepts: how many.
+fn join_waiting(work: &mut Work, line: &mut Line) -> u64 {
+    let Work::Lists(ahead) = work else { return 0 };
+    let mut joined = 0;
+    while matches!(line.queue.front(), Some((Work::Lists(_), _))) {
+        match line.queue.pop_front() {
+            Some((Work::Lists(next), at)) => match ahead.join(next) {
+                Ok(()) => joined += 1,
+                Err(next) => {
+                    line.queue.push_front((Work::Lists(next), at));
+                    break;
+                }
+            },
+            Some(other) => {
+                line.queue.push_front(other);
+                break;
+            }
+            None => break,
+        }
+    }
+    joined
+}
+
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
@@ -239,14 +312,16 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (work, at) = {
+        let (work, at, joined) = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some((mut work, at)) = line.queue.pop_front() else { continue };
+            let joined = if joining() { join_waiting(&mut work, &mut line) } else { 0 };
+            (work, at, joined)
         };
+        add(JOINED, joined);
         let delay = at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
@@ -263,7 +338,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += 1;
+            line.done += 1 + joined;
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
@@ -271,11 +346,30 @@ fn worker() {
 }
 
 /// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
+///
+/// The counters above are swapped here, every five seconds, while the
+/// caller's `frames` is the count of the frame line's last one-second window:
+/// dividing by it made every per-frame figure about five times too large
+/// (one present drain a frame read as 5). The frames presented since the last
+/// line ([`frames_presented`]) are used instead.
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if !on() {
+        return;
+    }
+    let counted = FRAMES.swap(0, Relaxed);
+    let frames = if counted > 0 { counted as f64 } else { frames };
+    if frames <= 0.0 {
         return;
     }
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+    let now = Instant::now();
+    let interval_us = {
+        let mut last = LAST_LINE.lock().unwrap_or_else(|e| e.into_inner());
+        let us = last.map(|t| now.duration_since(t).as_micros() as u64);
+        *last = Some(now);
+        us
+    };
+    let busy_share = interval_us.filter(|&us| us > 0).map_or(0.0, |us| 100.0 * s[RUN_US] as f64 / us as f64);
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
@@ -287,7 +381,9 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; larp-submit-ahead \
+         busy {busy_share:.0}% of the interval; on the title's threads before taking the lists {:.3} ms waiting for their \
+         translation ({:.1} calls); {:.1} title submissions joined to the one before (LARP_SUBMIT_AHEAD_JOIN)",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -307,6 +403,9 @@ pub(crate) fn line(frames: f64) {
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
         s[QUEUED_MOST],
+        ms(s[THIN_US]),
+        per(s[THIN]),
+        per(s[JOINED]),
     );
 }
 

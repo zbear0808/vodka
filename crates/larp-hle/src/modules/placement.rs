@@ -735,11 +735,66 @@ fn placed(mask: u64) -> Placed {
         return Placed::AsItIs;
     }
     match cores() {
-        Ok(cores) => Placed::Host(
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-        ),
+        Ok(cores) => placed_on(cores, mask),
         Err(_) => Placed::Dropped,
     }
+}
+
+/// A mask of console processors as the host processors `map` gives each.
+fn placed_on(map: &[u64; CONSOLE_PROCESSORS], mask: u64) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    Placed::Host((0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | map[k]))
+}
+
+/// `LARP_CONSOLE_MAP`: where each console processor's threads run, read
+/// once. Seven entries (one per console core, both of its processors) or
+/// fourteen (one per console processor), separated by `;`, each a list as
+/// the other `LARP_*_CORES` take it (`0-7`, `8-23`, `0xff`) or `fast` /
+/// `slow`. With it the title's own placement (`SetThreadGroupAffinity`) is
+/// translated in any mode, e.g. `0-7;0-7;0-7;0-7;8-23;8-23;8-23` keeps
+/// console cores 0-3 on the faster cores and the recording threads' cores
+/// (console processors 8-12) with the slower ones. `None` when unset or
+/// malformed (said once).
+fn console_map() -> Option<&'static [u64; CONSOLE_PROCESSORS]> {
+    static MAP: OnceLock<Option<[u64; CONSOLE_PROCESSORS]>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let text = std::env::var("LARP_CONSOLE_MAP").ok()?;
+        let parts: Vec<&str> = text.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let each = match parts.len() {
+            7 => 2,
+            CONSOLE_PROCESSORS => 1,
+            n => {
+                tracing::warn!(entries = n, "thread placement: LARP_CONSOLE_MAP needs 7 or 14 entries separated by ';'; ignored");
+                return None;
+            }
+        };
+        let allowed = process_mask()?;
+        let mut map = [0u64; CONSOLE_PROCESSORS];
+        for (k, part) in parts.iter().enumerate() {
+            let asked = match part.to_ascii_lowercase().as_str() {
+                "fast" => better().map(|(preferred, _)| preferred),
+                "slow" => better().map(|(_, fast)| !fast),
+                other => larp_gpu::cpu_list(other),
+            };
+            let mask = asked.unwrap_or(0) & allowed;
+            if mask == 0 {
+                tracing::warn!(entry = %part, "thread placement: a LARP_CONSOLE_MAP entry names none of the process's processors; ignored");
+                return None;
+            }
+            for j in 0..each {
+                map[k * each + j] = mask;
+            }
+        }
+        tracing::info!(
+            "thread placement: console processors 0 to {} run on the host's processors {} (LARP_CONSOLE_MAP)",
+            CONSOLE_PROCESSORS - 1,
+            map.iter().map(|&m| listed(m)).collect::<Vec<_>>().join("; ")
+        );
+        Some(map)
+    })
+    .as_ref()
 }
 
 /// Says each mask of console processors the title places threads with once,
@@ -775,7 +830,14 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let map = console_map();
+    let placed = if let Some(map) = map {
+        placed_on(map, asked.mask as u64)
+    } else if mode() == Mode::Title {
+        placed(asked.mask as u64)
+    } else {
+        Placed::Dropped
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -784,6 +846,16 @@ pub extern "system" fn SetThreadGroupAffinity(
             let host = GroupAffinity { mask: mask as usize, ..asked };
             let done = set(thread, &host, previous);
             said(asked.mask as u64, Some(mask), done != 0);
+            if map.is_some() {
+                let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+                tracing::info!(
+                    thread = id,
+                    console = listed(asked.mask as u64),
+                    host = listed(mask),
+                    accepted = done != 0,
+                    "thread placement: a title thread placed on console processors, put where LARP_CONSOLE_MAP says"
+                );
+            }
             done
         }
         Placed::Dropped => {
