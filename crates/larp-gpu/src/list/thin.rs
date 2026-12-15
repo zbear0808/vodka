@@ -933,11 +933,15 @@ fn start() {
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
+    // `LARP_THIN_MASK=8-23`: the translators on these processors only.
+    let thin_mask = std::env::var("LARP_THIN_MASK").ok().and_then(|v| crate::host::cpu_list(&v));
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
-            if fast_cores {
+            if let Some(mask) = thin_mask {
+                crate::host::bind_current_thread(mask);
+            } else if fast_cores {
                 crate::host::frame_thread();
             }
             if boost_prio {
@@ -975,7 +979,7 @@ fn start() {
         threads = n,
         largest_first = largest_first(),
         priority = if boost_prio { "above_normal" } else { "normal" },
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = if thin_mask.is_some() { "mask" } else if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }

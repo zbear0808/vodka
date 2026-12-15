@@ -146,6 +146,22 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // Thread placement, counts and priorities.
+    "LARP_CORES",
+    "LARP_TITLE_CORES",
+    "LARP_SUBMIT_CORES",
+    "LARP_MAIN_CORES",
+    "LARP_SUBMIT_PRIORITY",
+    "LARP_FRAME_CORES",
+    "LARP_BG_CORES",
+    "LARP_FRAME_THREADS",
+    "LARP_THIN_MASK",
+    "LARP_TITLE_PRIORITY_MAX",
+    "LARP_PRIORITY_BOOST",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

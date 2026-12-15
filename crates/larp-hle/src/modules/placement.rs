@@ -262,16 +262,108 @@ fn mode() -> Mode {
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
+///
+/// Overrides, any mode (lists as `0-7`, `2-7,16-23`, `0xff`, or the words
+/// `fast` / `slow` for the host's faster / other cores):
+/// - `LARP_TITLE_CORES`: the title's threads (and the frame threads, unless
+///   `LARP_FRAME_CORES`) are bound there; the title's own masks are dropped.
+/// - `LARP_MAIN_CORES`: the title's main thread alone (after `LARP_TITLE_CORES`).
+/// - `LARP_SUBMIT_CORES`: each thread that prepares title submissions (the
+///   title's submitting thread, `larp-submit-ahead`) is bound there at its
+///   first submission and raised to `LARP_SUBMIT_PRIORITY` (default 2,
+///   `THREAD_PRIORITY_HIGHEST`).
+/// - `LARP_FRAME_CORES`: the layer's frame threads (relay, lander, wide
+///   refresh workers, texture thread, frame pacer, submit-ahead).
+/// - `LARP_BG_CORES`: background pipeline workers and decompression (else the
+///   host's slower class on a hybrid host, unless `LARP_BG_ECORES=0`).
+/// - `LARP_FRAME_THREADS`: the processor count the layer's small-CPU guards see.
 pub fn start() {
-    if let Some(mask) = bound_to() {
+    let bound = bound_to();
+    if let Some(mask) = bound {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
+    }
+    if let Some(n) = std::env::var("LARP_FRAME_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        tracing::info!(frame_threads = n, "thread placement: LARP_FRAME_THREADS sets the count the layer's guards see");
+        larp_gpu::set_frame_threads(n);
+    }
+    if bound.is_some() || frame_cores().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
-        #[cfg(feature = "diagnostics")]
+    }
+    if let Some(mask) = cpu_env("LARP_BG_CORES") {
+        BACKGROUND_MASK.store(mask, Relaxed);
+    } else if BACKGROUND_MASK.load(Relaxed) == 0
+        && mode() != Mode::Free
+        && let (Some(allowed), Some((_, fast))) = (process_mask(), better())
+    {
+        BACKGROUND_MASK.store(spare_cores(allowed, fast), Relaxed);
+    }
+    if background_ecores_mask().is_some() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
+    if let Some(mask) = submit_cores() {
+        tracing::info!(cores = listed(mask), "thread placement: submitting threads are bound as they first submit (LARP_SUBMIT_CORES)");
+        larp_gpu::on_submit_thread(submit_thread);
+    }
+    #[cfg(feature = "diagnostics")]
+    if bound.is_some() {
         larp_gpu::on_report(report);
     }
+}
+
+/// The process's processors.
+fn process_mask() -> Option<u64> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    (get(process, &mut allowed, &mut system) != 0).then_some(allowed as u64)
+}
+
+/// The processors the variable `name` lists, within the process's: a list
+/// ([`larp_gpu::cpu_list`]) or `fast` / `slow`.
+fn cpu_env(name: &str) -> Option<u64> {
+    let text = std::env::var(name).ok()?;
+    let text = text.trim();
+    let allowed = process_mask()?;
+    let asked = match text.to_ascii_lowercase().as_str() {
+        "fast" => better().map(|(preferred, _)| preferred),
+        "slow" => better().map(|(_, fast)| !fast),
+        other => larp_gpu::cpu_list(other),
+    };
+    let mask = asked.unwrap_or(0) & allowed;
+    if mask == 0 {
+        tracing::warn!("thread placement: {name}={text} names none of the process's processors ({}); ignored", listed(allowed));
+        return None;
+    }
+    Some(mask)
+}
+
+/// `LARP_FRAME_CORES`, read once.
+fn frame_cores() -> Option<u64> {
+    static MASK: OnceLock<Option<u64>> = OnceLock::new();
+    *MASK.get_or_init(|| cpu_env("LARP_FRAME_CORES"))
+}
+
+/// `LARP_SUBMIT_CORES`, read once.
+fn submit_cores() -> Option<u64> {
+    static MASK: OnceLock<Option<u64>> = OnceLock::new();
+    *MASK.get_or_init(|| cpu_env("LARP_SUBMIT_CORES"))
+}
+
+/// Binds a thread that prepares title submissions (`larp_gpu::on_submit_thread`):
+/// [`submit_cores`], at `LARP_SUBMIT_PRIORITY` (default `THREAD_PRIORITY_HIGHEST`).
+fn submit_thread() {
+    let Some(mask) = submit_cores() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let bound = set(current_thread(), mask as usize) != 0;
+    let priority = std::env::var("LARP_SUBMIT_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(2)
+        .clamp(-2, 15);
+    let raise = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let raised = raise(current_thread(), priority) != 0;
+    let id = host!("kernel32.dll", "GetCurrentThreadId": extern "system" fn() -> u32)();
+    tracing::info!(thread = id, cores = listed(mask), bound, priority, raised, "thread placement: a submitting thread placed (LARP_SUBMIT_CORES)");
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
@@ -340,7 +432,13 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| {
+        if let Some(mask) = cpu_env("LARP_TITLE_CORES") {
+            tracing::info!(bound = listed(mask), "thread placement: the title's threads are bound as LARP_TITLE_CORES says");
+            return Some(mask as usize);
+        }
+        if mode() == Mode::Fast { chosen() } else { None }
+    })
 }
 
 fn chosen() -> Option<usize> {
@@ -368,6 +466,8 @@ fn chosen() -> Option<usize> {
     // a handful of faster cores (4 Zen 5 beside 8 Zen 5c on a Ryzen AI 9 HX 370)
     // starves them, while the other class runs the same code at a lower clock.
     let bound_cores = classed_cores().map_or(0, |cores| cores_within(&cores, wanted));
+    // (Background work still goes to the other class: `start`.)
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     if bound_cores < MIN_BOUND_CORES {
         tracing::info!(
             bound = listed(wanted),
@@ -378,7 +478,6 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
@@ -411,6 +510,11 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    bind_to(thread, mask, side);
+}
+
+/// Binds `thread` to `mask`, counted for `side`.
+fn bind_to(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -433,6 +537,13 @@ fn current_thread() -> *mut c_void {
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+    // `LARP_MAIN_CORES`: the title's main thread (`spawn_main`'s) on these.
+    if std::thread::current().name() == Some("title-main")
+        && let Some(mask) = cpu_env("LARP_MAIN_CORES")
+    {
+        bind_to(current_thread(), mask as usize, Side::Title);
+        tracing::info!(cores = listed(mask), "thread placement: the title's main thread is bound (LARP_MAIN_CORES)");
+    }
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -487,9 +598,13 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     start(parameter)
 }
 
-/// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
+/// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`):
+/// `LARP_FRAME_CORES`, else where the title's threads run.
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    match frame_cores() {
+        Some(mask) => bind_to(current_thread(), mask as usize, Side::Layer),
+        None => bind(current_thread(), Side::Layer),
+    }
 }
 
 /// The report's line, when threads were bound since the last one.

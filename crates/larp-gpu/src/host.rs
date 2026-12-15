@@ -1687,6 +1687,65 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+/// What a thread that prepares title submissions calls the first time it
+/// does (`larp-hle`'s placement: `LARP_SUBMIT_CORES`).
+static ON_SUBMIT_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each thread that runs [`Host::submit`] calls, once per thread.
+pub fn on_submit_thread(start: fn()) {
+    let _ = ON_SUBMIT_THREAD.set(start);
+}
+
+/// Called at the start of every [`Host::submit`]: [`ON_SUBMIT_THREAD`] once per thread.
+#[inline]
+fn submit_thread() {
+    thread_local! { static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if SEEN.get() {
+        return;
+    }
+    SEEN.set(true);
+    if let Some(start) = ON_SUBMIT_THREAD.get() {
+        start();
+    }
+}
+
+/// A CPU list as `LARP_*_CORES` variables take it: `0-7`, `2-7,16-23`,
+/// `5`, or a hex mask `0xff00`. `None` on anything else or an empty mask.
+pub fn cpu_list(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().filter(|&m| m != 0);
+    }
+    let mut mask = 0u64;
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (first, last) = match part.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?),
+            None => {
+                let n = part.parse::<u32>().ok()?;
+                (n, n)
+            }
+        };
+        if first > last || last > 63 {
+            return None;
+        }
+        for n in first..=last {
+            mask |= 1u64 << n;
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
+/// Binds the calling thread to `mask` (a `LARP_*_CORES` list); false if refused.
+pub(crate) fn bind_current_thread(mask: u64) -> bool {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadAffinityMask(thread: *mut std::ffi::c_void, mask: usize) -> usize;
+    }
+    // SAFETY: plain calls on this thread's pseudo handle.
+    unsafe { SetThreadAffinityMask(GetCurrentThread(), mask as usize) != 0 }
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {
@@ -1756,7 +1815,7 @@ fn hitch_threshold_us() -> u64 {
         std::env::var("LARP_HITCH_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(65)
+            .unwrap_or(0) // local build: hitch reports off unless LARP_HITCH_MS is set
             .saturating_mul(1000)
     })
 }
@@ -10779,6 +10838,7 @@ impl Host {
         unique: bool,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        submit_thread();
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
