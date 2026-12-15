@@ -89,6 +89,9 @@ switch ($Stage) {
         # (Forward slashes: the runtime takes the path as given.)
         $rawArg = $raw -replace '\\', '/'
         $exe = Invoke-Cargo (Join-Path $repo 'target\pgo-gen') "-C target-cpu=$Cpu -C profile-generate=$rawArg --cfg vodka_pgo"
+        # The build scripts are instrumented too and write profiles as they
+        # run: only the game's count.
+        Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item
         Install-Exe $exe
         Write-Host ''
         Write-Host "Instrumented build: $exe"
