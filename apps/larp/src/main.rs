@@ -98,23 +98,37 @@ fn tune_allocator() {
 /// The PGO training build (`scripts/pgo.ps1`, `--cfg vodka_pgo` with
 /// `-Cprofile-generate`): the counters are written every 15 s, since the
 /// title ends the process with `ExitProcess`, past the profiler runtime's
-/// own write at `exit`. Each write holds every count so far (it replaces
-/// the file of the last one).
+/// own write at `exit`. Each write holds every count so far and replaces
+/// its file: not the runtime's default name, whose `%m` merges each write
+/// into the file (cumulative counts added again every 15 s overflowed
+/// them). Two files taken in turn (`-a`, `-b`), so a write cut short by
+/// the process ending leaves the other whole.
 #[cfg(vodka_pgo)]
 fn pgo_flush() {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
     }
-    let spawned = std::thread::Builder::new().name("larp-pgo".into()).spawn(|| {
-        loop {
+    let dir = option_env!("VODKA_PGO_DIR").unwrap_or(".");
+    let names = ["a", "b"].map(|k| {
+        std::ffi::CString::new(format!("{dir}/vodka-%p-{k}.profraw")).expect("no NUL in the PGO directory")
+    });
+    // SAFETY: the runtime keeps the pointer; the names live for the process.
+    let names: &'static [std::ffi::CString; 2] = Box::leak(Box::new(names));
+    unsafe { __llvm_profile_set_filename(names[0].as_ptr()) };
+    let spawned = std::thread::Builder::new().name("larp-pgo".into()).spawn(move || {
+        for turn in 0usize.. {
             std::thread::sleep(std::time::Duration::from_secs(15));
             // SAFETY: the profiler runtime linked by -Cprofile-generate; it
             // only reads the counters.
-            let failed = unsafe { __llvm_profile_write_file() };
+            let failed = unsafe {
+                __llvm_profile_set_filename(names[turn % 2].as_ptr());
+                __llvm_profile_write_file()
+            };
             tracing::debug!(failed, "pgo: profile counters written");
         }
     });
-    tracing::warn!(ok = spawned.is_ok(), "pgo: instrumented training build, counters written every 15 s");
+    tracing::warn!(ok = spawned.is_ok(), dir, "pgo: instrumented training build, counters written every 15 s");
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as

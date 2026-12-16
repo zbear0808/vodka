@@ -63,9 +63,11 @@ function Install-Exe([string]$exe) {
 }
 
 function Invoke-Cargo([string]$targetDir, [string]$rustflags) {
-    $saved = @{ RUSTFLAGS = $env:RUSTFLAGS; CARGO_TARGET_DIR = $env:CARGO_TARGET_DIR; CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS }
+    $saved = @{ RUSTFLAGS = $env:RUSTFLAGS; CARGO_TARGET_DIR = $env:CARGO_TARGET_DIR; CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS; VODKA_PGO_DIR = $env:VODKA_PGO_DIR }
     try {
         $env:RUSTFLAGS = $rustflags
+        # Where the training build writes its counters (main.rs `pgo_flush`).
+        $env:VODKA_PGO_DIR = $raw -replace '\\', '/'
         $env:CARGO_TARGET_DIR = $targetDir
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
         Push-Location $repo
@@ -85,13 +87,20 @@ function Invoke-Cargo([string]$targetDir, [string]$rustflags) {
 switch ($Stage) {
     'instrument' {
         New-Item -ItemType Directory -Force -Path $raw | Out-Null
-        Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item
+        # Earlier sessions' counters are kept aside, not merged into the new profile.
+        $old = @(Get-ChildItem -LiteralPath $raw -Filter 'vodka-*.profraw' -ErrorAction SilentlyContinue)
+        if ($old.Count -gt 0) {
+            $aside = Join-Path $pgo ('old-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            New-Item -ItemType Directory -Force -Path $aside | Out-Null
+            $old | Move-Item -Destination $aside
+            Write-Host "moved $($old.Count) earlier profiles to $aside"
+        }
         # (Forward slashes: the runtime takes the path as given.)
         $rawArg = $raw -replace '\\', '/'
         $exe = Invoke-Cargo (Join-Path $repo 'target\pgo-gen') "-C target-cpu=$Cpu -C profile-generate=$rawArg --cfg vodka_pgo"
-        # The build scripts are instrumented too and write profiles as they
-        # run: only the game's count.
-        Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -ErrorAction SilentlyContinue | Remove-Item
+        # The build scripts are instrumented too and write profiles under the
+        # runtime's default names as they run: only the game's count.
+        Get-ChildItem -LiteralPath $raw -Filter 'default_*.profraw' -ErrorAction SilentlyContinue | Remove-Item
         Install-Exe $exe
         Write-Host ''
         Write-Host "Instrumented build: $exe"
@@ -105,9 +114,10 @@ switch ($Stage) {
             $profdata = Get-ChildItem -Path (Join-Path $sysroot 'lib\rustlib') -Recurse -Filter 'llvm-profdata.exe' | Select-Object -First 1
         }
         if (-not $profdata) { throw 'llvm-profdata not found (rustup component add llvm-tools)' }
-        $files = @(Get-ChildItem -LiteralPath $raw -Filter '*.profraw' -ErrorAction SilentlyContinue)
+        $files = @(Get-ChildItem -LiteralPath $raw -Filter 'vodka-*.profraw' -ErrorAction SilentlyContinue)
         if ($files.Count -eq 0) { throw "no profiles in ${raw}: run the instrumented build first" }
-        & $profdata.FullName merge -o $merged @($files | ForEach-Object FullName)
+        # (A file cut short as the game ended is skipped: its pair is whole.)
+        & $profdata.FullName merge --failure-mode=all -o $merged @($files | ForEach-Object FullName)
         if ($LASTEXITCODE -ne 0) { throw 'llvm-profdata merge failed' }
         $mergedArg = $merged -replace '\\', '/'
         $exe = Invoke-Cargo (Join-Path $repo 'target\pgo-use') "-C target-cpu=$Cpu -C profile-use=$mergedArg -C llvm-args=-pgo-warn-mismatch=false"
