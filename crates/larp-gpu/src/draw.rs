@@ -3073,7 +3073,6 @@ const DRAW_COUNTER_SHARDS: usize = 16;
 struct DrawCounterShard {
     drawn: AtomicU64,
     dispatched: AtomicU64,
-    culled: AtomicU64,
     #[cfg(feature = "diagnostics")]
     failures: [[AtomicU64; 4]; 2],
 }
@@ -3083,7 +3082,6 @@ impl DrawCounterShard {
         Self {
             drawn: AtomicU64::new(0),
             dispatched: AtomicU64::new(0),
-            culled: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             failures: [const { [const { AtomicU64::new(0) }; 4] }; 2],
         }
@@ -3122,18 +3120,6 @@ fn inc_drawn() {
 #[inline]
 fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Draws and dispatches with no work (a zero count) culled before their
-/// bind; per-thread shard, as the counts above.
-#[inline]
-fn cull_empty() {
-    my_counter_shard().culled.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Draws and dispatches culled for want of work so far ([`cull_empty`]).
-pub(crate) fn culled() -> u64 {
-    DRAW_COUNTERS.iter().map(|s| s.culled.load(Ordering::Relaxed)).sum()
 }
 
 /// Draws run on the host so far.
@@ -6751,12 +6737,6 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
-        // No groups: nothing runs on the host either. Culled before the bind,
-        // its lookups and its root arguments.
-        if x == 0 || y == 0 || z == 0 {
-            cull_empty();
-            return;
-        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -7634,11 +7614,6 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.rect_indirect_cache = None;
-        if x == 0 {
-            cull_empty();
-            self.queried(list, true);
-            return;
-        }
         if self.masked_out() {
             return;
         }
@@ -10541,11 +10516,6 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if vertices == 0 || instances == 0 {
-            cull_empty();
-            self.queried(list, true);
-            return;
-        }
         if self.masked_out() {
             return;
         }
@@ -10728,11 +10698,6 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if indices == 0 || instances == 0 {
-            cull_empty();
-            self.queried(list, true);
-            return;
-        }
         if self.masked_out() {
             return;
         }
